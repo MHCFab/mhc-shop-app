@@ -45,6 +45,7 @@ export default function NavBar({
   const adminLinks = [
     { href: "/admin", label: "Dashboard" },
     { href: "/admin/jobs", label: "Jobs" },
+    { href: "/admin/quotes", label: "Quotes" },
     { href: "/admin/customers", label: "Customers" },
     { href: "/admin/inventory", label: "Inventory" },
     { href: "/admin/suppliers", label: "Suppliers" },
