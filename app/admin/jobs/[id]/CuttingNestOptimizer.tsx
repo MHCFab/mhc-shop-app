@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { createClient } from "../../../lib/supabase";
-import { pullSticks, saveDrop } from "../../../lib/inventory";
+import { pullSticks, saveDrop, getMiteredDrops, type MiteredDrop } from "../../../lib/inventory";
 import NestSticksView from "../../../components/NestSticksView";
 import {
   optimizeNest,
@@ -14,7 +14,11 @@ import {
   depthCandidates,
   depthHint,
   reservePlannedStock,
+  sameDropEnd,
+  dropEndKey,
   type PlannedDrop,
+  type RackLine,
+  type DropEnd,
   type CutPartInput,
   type CutStockInput,
   type NestResult,
@@ -118,6 +122,31 @@ const PRINT_CSS = `
 /** 288 -> 24'-0" */
 function feetText(v: number) {
   return formatLength(v);
+}
+
+/** How a drop's mitered end reads on screen, e.g. 45° / */
+function endText(e: DropEnd) {
+  const a = Number(e.angle);
+  return (a < 10 ? a.toFixed(1) : a.toFixed(0)) + "° " + (e.dir === -1 ? "\\" : "/");
+}
+
+/**
+ * Split the rack's per-length totals (FEET) into mitered-drop lines and the
+ * square rest. Totals never change - this only says which of them are mitered.
+ */
+function splitRack(totals: { length: number; sticks: number }[], mitered: MiteredDrop[]): RackLine[] {
+  const out: RackLine[] = [];
+  for (const t of totals) {
+    let left = t.sticks;
+    for (const m of mitered) {
+      if (Math.abs(m.length - t.length) > 1e-9 || left <= 0) continue;
+      const n = Math.min(m.sticks, left);
+      if (n > 0) out.push({ length: t.length, sticks: n, end: m.end });
+      left -= n;
+    }
+    if (left > 0) out.push({ length: t.length, sticks: left });
+  }
+  return out;
 }
 
 function newRowId() {
@@ -254,6 +283,8 @@ export default function CuttingNestOptimizer({
   const [myCreatedAt, setMyCreatedAt] = useState<string | null>(null);
   /** Nests this plan leaned on that have been APPLIED since - their drops are real now. */
   const [appliedRefs, setAppliedRefs] = useState<string[]>([]);
+  /** Drops on the rack with a mitered end (DROP-MITER-END). */
+  const [mitered, setMitered] = useState<MiteredDrop[]>([]);
 
   const suggested = useMemo(() => depthCandidates(shape, size), [shape, size]);
 
@@ -337,6 +368,7 @@ export default function CuttingNestOptimizer({
     // have been applied since (so their drops are real inventory now).
     const oth = await fetchOthers();
     setOthers(oth);
+    setMitered(await getMiteredDrops(rawMaterialId));
     setMyCreatedAt((nest?.created_at as string | undefined) ?? null);
     const saved = (nest?.result as NestResult | null) || null;
     const refs = new Set<string>();
@@ -414,7 +446,7 @@ export default function CuttingNestOptimizer({
   // than all of them.
   const earlier = others.filter((o) => !myCreatedAt || o.createdAt < myCreatedAt);
   const held = reservePlannedStock(
-    availableLengths,
+    splitRack(availableLengths, mitered),
     earlier.map((o) => ({ nestId: o.id, jobNumber: o.jobNumber, result: o.result })),
     trackDrops
   );
@@ -569,7 +601,7 @@ export default function CuttingNestOptimizer({
     return ORDER_CHOICES[orderChoice] || ORDER_CHOICES.auto;
   }
 
-  function buildInputs(rack: { length: number; sticks: number }[], planned: PlannedDrop[]) {
+  function buildInputs(rack: RackLine[], planned: PlannedDrop[]) {
     const parts: CutPartInput[] = usableRows().map((r) => ({
       id: r.id,
       label: r.mark.trim() || "Part",
@@ -583,26 +615,30 @@ export default function CuttingNestOptimizer({
       material: rawMaterialId,
     }));
     // getAvailableLengths gives FEET; the optimizer works in inches.
+    // A mitered drop's length is its short point; leadEnd tells the optimizer
+    // which way its end leans so a matching part can start right on it.
     const stock: CutStockInput[] = rack.map((l) => ({
-      id: rawMaterialId + "-" + l.length,
-      label: inches(l.length * 12),
+      id: rawMaterialId + "-" + l.length + (l.end ? "-m" + dropEndKey(l.end) : ""),
+      label: inches(l.length * 12) + (l.end ? " (" + endText(l.end) + " end)" : ""),
       length: l.length * 12,
       qty: l.sticks,
       height: parseLength(settings.depth) ?? 0,
       costPerFoot,
       material: rawMaterialId,
+      ...(l.end ? { leadEnd: l.end } : {}),
     }));
     // Drops other jobs' nests are going to leave - used just like stock on hand.
     for (const p of planned) {
       stock.push({
-        id: "planned-" + p.nestId + "-" + p.length,
-        label: inches(p.length) + " (Job " + p.jobNumber + " drop)",
+        id: "planned-" + p.nestId + "-" + p.length + (p.end ? "-m" + dropEndKey(p.end) : ""),
+        label: inches(p.length) + " (Job " + p.jobNumber + " drop" + (p.end ? ", " + endText(p.end) + " end" : "") + ")",
         length: p.length,
         qty: p.qty,
         height: parseLength(settings.depth) ?? 0,
         costPerFoot,
         material: rawMaterialId,
         plannedFrom: { nestId: p.nestId, jobNumber: p.jobNumber },
+        ...(p.end ? { leadEnd: p.end } : {}),
       });
     }
     // Lengths that can be bought. The optimizer only plans on these once the
@@ -649,9 +685,11 @@ export default function CuttingNestOptimizer({
       // Read the other jobs' nests fresh - one may have changed in another tab.
       const fresh = await fetchOthers();
       setOthers(fresh);
+      const ends = await getMiteredDrops(rawMaterialId);
+      setMitered(ends);
       const ahead = fresh.filter((o) => !myCreatedAt || o.createdAt < myCreatedAt);
       const hold = reservePlannedStock(
-        availableLengths,
+        splitRack(availableLengths, ends),
         ahead.map((o) => ({ nestId: o.id, jobNumber: o.jobNumber, result: o.result })),
         trackDrops
       );
@@ -726,12 +764,38 @@ export default function CuttingNestOptimizer({
       }
       return { ...p, lengthFeet: best ? best.length : p.lengthFeet, have: best ? best.sticks : 0 };
     });
-    const short = snapped.filter((p) => p.have < p.quantity);
+    // Pulls of mitered drops are separate lines at the same length, so add
+    // them up per length before comparing with what's on hand.
+    const needAt = new Map<number, { need: number; have: number }>();
+    for (const p of snapped) {
+      const n = needAt.get(p.lengthFeet) || { need: 0, have: p.have };
+      n.need += p.quantity;
+      needAt.set(p.lengthFeet, n);
+    }
+    const short = Array.from(needAt.entries()).filter(([, n]) => n.have < n.need);
     if (short.length) {
       setError(
         "Stock has changed since this nest was made - not enough on hand at " +
-          short.map((p) => inches(p.lengthFeet * 12)).join(", ") +
+          short.map(([len]) => inches(len * 12)).join(", ") +
           ". Re-optimize, then Apply."
+      );
+      return;
+    }
+    // A part planned to start on a drop's mitered end needs that drop to still
+    // be there. Check against the rack as it is right now.
+    const endsNow = await getMiteredDrops(rawMaterialId);
+    const goneEnd = snapped.filter((p) => {
+      if (!p.end) return false;
+      const have = endsNow
+        .filter((m) => Math.abs(m.length - p.lengthFeet) < 1e-9 && sameDropEnd(m.end, p.end))
+        .reduce((a, m) => a + m.sticks, 0);
+      return have < p.quantity;
+    });
+    if (goneEnd.length) {
+      setError(
+        "A mitered drop this nest uses isn't on the rack any more (" +
+          goneEnd.map((p) => inches(p.lengthFeet * 12)).join(", ") +
+          "). Re-optimize, then Apply."
       );
       return;
     }
@@ -755,6 +819,7 @@ export default function CuttingNestOptimizer({
           length: p.lengthFeet,
           quantity: p.quantity,
           costPerFoot,
+          ...(p.end ? { end: p.end } : {}),
         });
       }
       if (trackDrops) {
@@ -767,6 +832,7 @@ export default function CuttingNestOptimizer({
             quantity: d.quantity,
             costPerFoot,
             jobNumber,
+            ...(d.end ? { end: d.end } : {}),
           });
         }
       }
@@ -778,6 +844,7 @@ export default function CuttingNestOptimizer({
           .eq("id", nestId);
       }
       setAppliedAt(stamp);
+      setMitered(await getMiteredDrops(rawMaterialId));
       setNote("Applied. The pulls and drops are listed above, each with its own Undo.");
       if (onChanged) onChanged();
     } finally {
@@ -999,8 +1066,10 @@ export default function CuttingNestOptimizer({
             <table className="w-full text-sm">
               <tbody>
                 {availableLengths.map((l) => {
-                  const free = held.rack.find((r) => Math.abs(r.length - l.length) < 1e-9)?.sticks ?? 0;
+                  const here = held.rack.filter((r) => Math.abs(r.length - l.length) < 1e-9);
+                  const free = here.reduce((a, r) => a + r.sticks, 0);
                   const spoken = l.sticks - free;
+                  const ends = here.filter((r) => r.end && r.sticks > 0);
                   return (
                     <tr key={l.length} className="border-t border-gray-200 first:border-t-0">
                       <td className="py-1 font-mono text-gray-900">{inches(l.length * 12)}</td>
@@ -1009,15 +1078,21 @@ export default function CuttingNestOptimizer({
                         {spoken > 0 && (
                           <span className="text-xs text-gray-500"> &middot; {spoken} held for other jobs&apos; nests</span>
                         )}
+                        {ends.map((r) => (
+                          <span key={dropEndKey(r.end)} className="block text-xs text-teal-700">
+                            {r.sticks} with a {endText(r.end!)} mitered end
+                          </span>
+                        ))}
                       </td>
                     </tr>
                   );
                 })}
                 {held.planned.map((p) => (
-                  <tr key={p.nestId + "-" + p.length} className="border-t border-gray-200 first:border-t-0">
+                  <tr key={p.nestId + "-" + p.length + "-" + dropEndKey(p.end)} className="border-t border-gray-200 first:border-t-0">
                     <td className="py-1 font-mono text-purple-800">{inches(p.length)}</td>
                     <td className="py-1 text-purple-800 text-right">
-                      {p.qty} &middot; drop from Job {p.jobNumber} <span className="text-xs">(not cut yet)</span>
+                      {p.qty} &middot; drop from Job {p.jobNumber}
+                      {p.end ? ", " + endText(p.end) + " end" : ""} <span className="text-xs">(not cut yet)</span>
                     </td>
                   </tr>
                 ))}

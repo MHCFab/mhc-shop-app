@@ -52,6 +52,10 @@ export default function NestSticksView({
         // what the viewBox has to be or the lean comes out wrong. Fall back
         // only when the plan was made with no depth recorded.
         const vbDepth = st.height > 0 ? st.height : fallbackDepth > 0 ? fallbackDepth : 1;
+        // A drop with a mitered end has |leadS| more steel on its long side than
+        // its length (the short point), so the drawing is that much wider.
+        const lead = st.leadS || 0;
+        const span = st.stockLength + Math.abs(lead);
         return (
           // "nest-stick" lets the print sheet keep a stick from splitting across pages.
           <div key={i} className={(large ? "p-4" : "p-3") + " nest-stick"}>
@@ -73,6 +77,13 @@ export default function NestSticksView({
               ) : printable ? (
                 <span className="text-xs text-gray-500">from the rack</span>
               ) : null}
+              {st.leadEnd && (
+                <span className="px-1.5 py-0.5 rounded border border-teal-300 bg-teal-50 text-xs font-semibold text-teal-800">
+                  {lead
+                    ? "Drop with a " + (angleText(lead, st.height) || "mitered") + " end (left)"
+                    : "Drop has a mitered end, cut at another depth - used as square"}
+                </span>
+              )}
               <span className="ml-auto text-xs font-mono text-gray-500">
                 used {inches(st.consumed)} &middot; drop {inches(st.drop)}{" "}
                 {st.usableDrop ? (
@@ -95,11 +106,22 @@ export default function NestSticksView({
               }
             >
               <svg
-                viewBox={"0 0 " + st.stockLength + " " + vbDepth}
+                viewBox={"0 0 " + span + " " + vbDepth}
                 preserveAspectRatio="none"
                 className="absolute inset-0 h-full w-full"
                 aria-hidden="true"
               >
+                {/* The wedge a mitered drop is already missing at its start. */}
+                {lead !== 0 && (
+                  <polygon
+                    points={
+                      lead > 0
+                        ? "0,0 " + lead + ",0 0," + vbDepth
+                        : "0,0 0," + vbDepth + " " + -lead + "," + vbDepth
+                    }
+                    fill="#ffffff"
+                  />
+                )}
                 {st.pieces.map((p, j) => (
                   <polygon
                     key={j}
@@ -119,14 +141,19 @@ export default function NestSticksView({
               {st.pieces.map((p, j) => (
                 <span
                   key={j}
-                  title={p.label + " " + inches(p.length) + (p.sharedCut ? " — shares the previous cut" : "")}
+                  title={
+                    p.label +
+                    " " +
+                    inches(p.length) +
+                    (p.onDropEnd ? " — starts on the drop's mitered end" : p.sharedCut ? " — shares the previous cut" : "")
+                  }
                   className={
                     (large ? "text-xs " : "text-[10px] ") +
                     "pointer-events-none absolute top-1/2 -translate-y-1/2 truncate px-0.5 text-center font-medium text-blue-900"
                   }
                   style={{
-                    left: (p.startX / st.stockLength) * 100 + "%",
-                    width: ((p.endX - p.startX) / st.stockLength) * 100 + "%",
+                    left: (p.startX / span) * 100 + "%",
+                    width: ((p.endX - p.startX) / span) * 100 + "%",
                   }}
                 >
                   {p.label}
@@ -161,6 +188,7 @@ export default function NestSticksView({
                         ) : (
                           "square"
                         )}
+                        {p.onDropEnd ? " · starts on the drop's mitered end, no cut" : ""}
                         {p.sharedCut ? " · shares the previous cut" : ""}
                         {p.flipped ? " · turned" : ""}
                       </td>

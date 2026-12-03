@@ -1,4 +1,5 @@
 import { createClient } from "./supabase";
+import type { DropEnd } from "./nest-optimizer";
 
 const SHAPES_MAP: Record<string, string> = {
   round_tube: "Round Tube",
@@ -898,6 +899,93 @@ export async function getAvailableLengths(rawMaterialId: string): Promise<{ leng
     .sort((a, b) => b.length - a.length);
 }
 
+/**
+ * Drops on the rack that have a mitered end (DROP-MITER-END), per length.
+ *
+ * Inventory still nets sticks BY LENGTH; this only says how many of the sticks
+ * at a length are mitered drops. Rows carry the miter in end_miter_angle /
+ * end_miter_dir / end_miter_depth_inches - a nest's saved drop writes them, and
+ * the nest's pull of that drop writes the same values so the two net out.
+ *
+ * Untagged rows (purchases, hand-saved drops, manual pulls) net among
+ * themselves first. Only when untagged pulls outnumber untagged stock at a
+ * length do they eat into the mitered drops there. And never more mitered
+ * drops than the length has sticks.
+ *
+ * Before the columns exist, or on any read error, this returns nothing and
+ * every drop counts as square - exactly the old behaviour.
+ */
+export type MiteredDrop = { length: number; end: DropEnd; sticks: number };
+
+export async function getMiteredDrops(rawMaterialId: string): Promise<MiteredDrop[]> {
+  const supabase = createClient();
+  const { data, error } = await supabase
+    .from("raw_material_inventory")
+    .select("stick_length_feet, quantity_sticks, end_miter_angle, end_miter_dir, end_miter_depth_inches")
+    .eq("raw_material_id", rawMaterialId);
+  if (error || !data) return [];
+
+  type Row = {
+    stick_length_feet: number | string;
+    quantity_sticks: number | string;
+    end_miter_angle: number | string | null;
+    end_miter_dir: number | string | null;
+    end_miter_depth_inches: number | string | null;
+  };
+  type Group = { net: number; plain: number; ends: Map<string, { end: DropEnd; sticks: number }> };
+  const groups = new Map<number, Group>();
+  for (const r of data as unknown as Row[]) {
+    const len = Number(r.stick_length_feet);
+    const q = Number(r.quantity_sticks) || 0;
+    let g = groups.get(len);
+    if (!g) {
+      g = { net: 0, plain: 0, ends: new Map() };
+      groups.set(len, g);
+    }
+    g.net += q;
+    const angle = Number(r.end_miter_angle) || 0;
+    const depth = Number(r.end_miter_depth_inches) || 0;
+    if (angle > 0 && depth > 0) {
+      const end: DropEnd = { angle, dir: Number(r.end_miter_dir) === -1 ? -1 : 1, depth };
+      const key = angle.toFixed(2) + "|" + end.dir + "|" + depth.toFixed(3);
+      const e = g.ends.get(key);
+      if (e) e.sticks += q;
+      else g.ends.set(key, { end, sticks: q });
+    } else {
+      g.plain += q;
+    }
+  }
+
+  const out: MiteredDrop[] = [];
+  for (const [length, g] of groups) {
+    let short = Math.max(0, -g.plain);
+    let room = Math.max(0, g.net);
+    const tagged = Array.from(g.ends.values())
+      .filter((e) => e.sticks > 0)
+      .sort((a, b) => b.sticks - a.sticks);
+    for (const e of tagged) {
+      let n = e.sticks;
+      const eat = Math.min(n, short);
+      n -= eat;
+      short -= eat;
+      n = Math.min(n, room);
+      room -= n;
+      if (n > 0) out.push({ length, end: e.end, sticks: n });
+    }
+  }
+  return out;
+}
+
+/** The inventory columns for a drop's mitered end, or nothing for a square one. */
+function endColumns(end?: DropEnd | null) {
+  if (!end || !(end.angle > 0) || !(end.depth > 0)) return {};
+  return {
+    end_miter_angle: end.angle,
+    end_miter_dir: end.dir === -1 ? -1 : 1,
+    end_miter_depth_inches: end.depth,
+  };
+}
+
 // Pull sticks of a given length from inventory (inserts a negative-quantity batch) and logs the cutting nest entry.
 export async function pullSticks(params: {
   companyId: string;
@@ -906,9 +994,11 @@ export async function pullSticks(params: {
   length: number;
   quantity: number;
   costPerFoot: number;
+  /** Pulling drops that have this mitered end - tags the pull so it nets against them. */
+  end?: DropEnd;
 }): Promise<void> {
   const supabase = createClient();
-  const { companyId, jobId, rawMaterialId, length, quantity, costPerFoot } = params;
+  const { companyId, jobId, rawMaterialId, length, quantity, costPerFoot, end } = params;
 
   // Deplete inventory with a negative batch at this length
   const { data: pullInv } = await supabase
@@ -925,6 +1015,7 @@ export async function pullSticks(params: {
       source_job_id: jobId,
       notes: "Sticks pulled for job cutting nest",
       entry_type: "pull",
+      ...endColumns(end),
     })
     .select("id")
     .single();
@@ -951,9 +1042,11 @@ export async function saveDrop(params: {
   quantity: number;
   costPerFoot: number;
   jobNumber: string;
+  /** The drop's mitered end, when a nest knows it. Length stays the SHORT point. */
+  end?: DropEnd;
 }): Promise<void> {
   const supabase = createClient();
-  const { companyId, jobId, rawMaterialId, length, quantity, costPerFoot, jobNumber } = params;
+  const { companyId, jobId, rawMaterialId, length, quantity, costPerFoot, jobNumber, end } = params;
 
   // Add the drop back into inventory
   const { data: inv } = await supabase
@@ -970,6 +1063,7 @@ export async function saveDrop(params: {
       source_job_id: jobId,
       notes: "Saved remnant from cutting nest",
       entry_type: "drop",
+      ...endColumns(end),
     })
     .select("id")
     .single();

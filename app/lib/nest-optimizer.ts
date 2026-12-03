@@ -37,6 +37,17 @@ export type MiterDir = 1 | -1;
 /** Another job's nest that a drop is coming from - the drop doesn't exist until that nest is applied. */
 export type PlannedSource = { nestId: string; jobNumber: string };
 
+/**
+ * A mitered end already on a drop (DROP-MITER-END), as inventory records it:
+ * the angle off square, which way it leans (the same "/" +1 / "\" -1 as the
+ * cut list), and the profile depth it was cut at.
+ *
+ * A drop's length in inventory is its SHORT point. The miter adds |s| of steel
+ * on the long side, and a part whose leading end matches the miter can start
+ * right on that end with no cut and no kerf.
+ */
+export type DropEnd = { angle: number; dir: MiterDir; depth: number };
+
 /** One line of a cut list: a mark, a length, how many, and both ends. */
 export type CutPartInput = {
   id: string;
@@ -75,6 +86,8 @@ export type CutStockInput = {
   toOrder?: boolean;
   /** A drop another job's unapplied nest is going to leave. Used like stock on hand. */
   plannedFrom?: PlannedSource;
+  /** This stick is a drop with one mitered end already on it. */
+  leadEnd?: DropEnd;
 };
 
 export type NestSettings = {
@@ -106,6 +119,8 @@ export type PlacedPiece = {
   /** True when this piece's leading cut was the same blade pass as its neighbour's trailing cut. */
   sharedCut: boolean;
   flipped: boolean;
+  /** Starts right on the drop's existing mitered end - no cut needed there. */
+  onDropEnd?: boolean;
 };
 
 export type NestStick = {
@@ -127,6 +142,16 @@ export type NestStick = {
   toOrder?: boolean;
   /** Cut from a drop another job's nest hasn't produced yet. */
   plannedFrom?: PlannedSource;
+  /** The stick is a drop with this mitered end on it (inventory's record of it). */
+  leadEnd?: DropEnd;
+  /**
+   * Signed miter offset of that end at this nest's depth. The stick's steel
+   * runs stockLength + |leadS| along the long side. Absent or 0 when the end
+   * was cut at a different depth and so can't be used as a miter here.
+   */
+  leadS?: number;
+  /** The mitered end the usable drop off this stick will have. */
+  dropEnd?: DropEnd;
 };
 
 /** One line of the shopping list: buy `qty` sticks `length` inches long. */
@@ -377,6 +402,47 @@ function kerfAxial(kerf: number, s: number, height: number): number {
   return (kerf * Math.sqrt(h * h + s * s)) / h;
 }
 
+/** How close a part's leading offset must be to a drop's mitered end to start on it, inches. */
+const DROP_END_TOL = 0.002;
+
+/**
+ * Signed offset of a drop's mitered end at this nest's depth. 0 when there is
+ * no miter, or when it was cut at a different depth (a rectangle tube lying the
+ * other way) - then the drop is treated as square at its short point, which is
+ * always safe.
+ */
+export function dropEndOffset(end: DropEnd | null | undefined, height: number): number {
+  const h = Number(height) || 0;
+  if (!end || !(Number(end.angle) > 0) || !(h > 0)) return 0;
+  if (Math.abs((Number(end.depth) || 0) - h) > 1 / 32) return 0;
+  return miterOffset(Number(end.angle), end.dir === -1 ? -1 : 1, h);
+}
+
+/** The mitered end a drop is left with when the last cut has offset s. */
+export function dropEndFor(s: number, height: number): DropEnd | undefined {
+  const h = Number(height) || 0;
+  if (!h || Math.abs(s) < 1e-6) return undefined;
+  const angle = Math.round(((Math.atan(Math.abs(s) / h) * 180) / Math.PI) * 10000) / 10000;
+  if (angle < 0.05) return undefined;
+  return { angle, dir: s < 0 ? -1 : 1, depth: Math.round(h * 10000) / 10000 };
+}
+
+/** Same mitered end (or both square)? */
+export function sameDropEnd(a: DropEnd | null | undefined, b: DropEnd | null | undefined): boolean {
+  if (!a || !b) return !a && !b;
+  return (
+    Math.abs(Number(a.angle) - Number(b.angle)) < 0.01 &&
+    (a.dir === -1 ? -1 : 1) === (b.dir === -1 ? -1 : 1) &&
+    Math.abs(Number(a.depth) - Number(b.depth)) < 1 / 64
+  );
+}
+
+/** A stable text key for a drop end, for grouping. "" for square. */
+export function dropEndKey(e: DropEnd | null | undefined): string {
+  if (!e) return "";
+  return Number(e.angle).toFixed(2) + "|" + (e.dir === -1 ? -1 : 1) + "|" + Number(e.depth).toFixed(3);
+}
+
 /**
  * The orientations a part can be placed in: identity, end-for-end (yaw),
  * rolled over (roll), and both. Duplicates are dropped.
@@ -409,10 +475,23 @@ function orientations(sLead: number, sTrail: number, allowFlip: boolean): [numbe
  *   b : bottom-face position of the most recent cut plane
  *   s : signed miter offset of that plane
  */
-type StickState = { b: number; s: number; started: boolean; cuts: number; shared: number };
+type StickState = {
+  b: number;
+  s: number;
+  started: boolean;
+  cuts: number;
+  shared: number;
+  /** Before the first piece: the offset of the stick's own starting end (0 = square). */
+  lead: number;
+};
 
-function newState(): StickState {
-  return { b: 0, s: 0, started: false, cuts: 0, shared: 0 };
+/**
+ * A fresh stick. `lead` is the offset of a drop's existing mitered end, 0 for
+ * a square end. The steel starts at x = 0 on whichever face is longer, so the
+ * end's plane sits at bottom position max(0, -lead).
+ */
+function newState(lead = 0): StickState {
+  return { b: Math.max(0, -lead), s: lead, started: false, cuts: 0, shared: 0, lead };
 }
 
 type AppendCtx = { kerf: number; height: number; capacity: number };
@@ -428,6 +507,7 @@ type AppendResult = {
   sTrail: number;
   consumed: number;
   sharedCut: boolean;
+  onDropEnd: boolean;
 };
 
 /** Try to append one placement to a stick. bottomLen = long point minus long-point excess. */
@@ -440,12 +520,22 @@ function tryAppend(
   let b: number;
   let s: number;
   let sharedCut = false;
+  let onDropEnd = false;
   let cuts = state.cuts;
   let shared = state.shared;
 
   if (!state.started) {
-    s = item.sLead;
-    b = Math.max(0, -s);
+    if (state.lead !== 0 && Math.abs(state.lead - item.sLead) < DROP_END_TOL) {
+      // The drop's own mitered end IS this piece's leading face: no cut, no kerf.
+      s = state.lead;
+      b = state.b;
+      onDropEnd = true;
+    } else {
+      // A new cut that has to stay inside the steel at every height. With a
+      // square end (lead 0) this is the original max(0, -s).
+      s = item.sLead;
+      b = state.b + Math.max(0, state.lead - s);
+    }
   } else if (Math.abs(state.s - item.sLead) < 1e-9) {
     // one blade pass serves both faces
     b = state.b;
@@ -458,9 +548,9 @@ function tryAppend(
     cuts += 1; // the extra pass that drops the wedge
   }
 
-  const p = b + kerfAxial(kerf, s, height);
+  const p = onDropEnd ? b : b + kerfAxial(kerf, s, height);
   const q = p + item.bottomLen;
-  const next: StickState = { b: q, s: item.sTrail, started: true, cuts: cuts + 1, shared };
+  const next: StickState = { b: q, s: item.sTrail, started: true, cuts: cuts + 1, shared, lead: 0 };
   const consumed = q + kerfAxial(kerf, item.sTrail, height) + Math.max(0, item.sTrail);
 
   return {
@@ -474,6 +564,7 @@ function tryAppend(
     sTrail: item.sTrail,
     consumed,
     sharedCut,
+    onDropEnd,
   };
 }
 
@@ -556,6 +647,9 @@ type StockRow = {
   height: number;
   toOrder: boolean;
   plannedFrom?: PlannedSource;
+  leadEnd?: DropEnd;
+  /** dropEndOffset(leadEnd, height) - 0 when the end can't be used as a miter. */
+  leadS: number;
 };
 
 type Group = {
@@ -600,6 +694,7 @@ function buildGroups(
             st.costPerFoot === undefined || st.costPerFoot === null ? null : Number(st.costPerFoot),
           height: Number(st.height) || 0,
           toOrder: true,
+          leadS: 0,
         });
       }
       grp.height = Math.max(grp.height, Number(st.height) || 0);
@@ -618,6 +713,8 @@ function buildGroups(
       height: Number(st.height) || 0,
       toOrder: false,
       plannedFrom: st.plannedFrom,
+      leadEnd: st.leadEnd,
+      leadS: dropEndOffset(st.leadEnd, Number(st.height) || 0),
     });
     grp.height = Math.max(grp.height, Number(st.height) || 0);
   }
@@ -671,19 +768,30 @@ type FillResult = {
   cuts: number;
   shared: number;
   drop: number;
+  /** Head trim actually taken - none off a drop's mitered end. */
+  startTrim: number;
+  /** The mitered end the drop is left with, if the last cut leans. */
+  dropEnd?: DropEnd;
 };
 
-/** Greedily fill one stick from `pool`. */
+/**
+ * Greedily fill one stick from `pool`. `lead` is the offset of the stick's own
+ * mitered end when it is a drop that has one (0 = square). A mitered drop's
+ * steel is stockLen (its short point) plus |lead| on the long side, and its
+ * mitered end is already clean, so no head trim comes off it.
+ */
 function fillStick(
   pool: PreparedPiece[],
   stockLen: number,
-  ctx: { kerf: number; height: number; trimStart: number; trimEnd: number },
+  ctx: { kerf: number; height: number; trimStart: number; trimEnd: number; lead?: number },
   rnd: () => number,
   greedy: boolean
 ): FillResult {
-  const capacity = stockLen - ctx.trimStart - ctx.trimEnd;
+  const lead = ctx.lead || 0;
+  const startTrim = lead ? 0 : ctx.trimStart;
+  const capacity = stockLen + Math.abs(lead) - startTrim - ctx.trimEnd;
   const c: AppendCtx = { kerf: ctx.kerf, height: ctx.height, capacity };
-  let state = newState();
+  let state = newState(lead);
   const seq: PlacedPiece[] = [];
   const used = new Set<number>();
 
@@ -751,14 +859,15 @@ function fillStick(
       sLead: pick.sl,
       sTrail: pick.st,
       bottomLen: pick.bl,
-      startX: pick.r.startX + ctx.trimStart,
-      endX: pick.r.endX + ctx.trimStart,
-      pBottom: pick.r.pBottom + ctx.trimStart,
-      qBottom: pick.r.qBottom + ctx.trimStart,
+      startX: pick.r.startX + startTrim,
+      endX: pick.r.endX + startTrim,
+      pBottom: pick.r.pBottom + startTrim,
+      qBottom: pick.r.qBottom + startTrim,
       sharedCut: pick.r.sharedCut,
       flipped: !(
         Math.abs(pick.sl - pick.piece.sLead) < 1e-9 && Math.abs(pick.st - pick.piece.sTrail) < 1e-9
       ),
+      ...(pick.r.onDropEnd ? { onDropEnd: true } : {}),
     });
   }
 
@@ -769,7 +878,9 @@ function fillStick(
     consumed,
     cuts: state.cuts,
     shared: state.shared,
-    drop: stockLen - ctx.trimStart - ctx.trimEnd - consumed,
+    drop: capacity - consumed,
+    startTrim,
+    dropEnd: state.started ? dropEndFor(state.s, ctx.height) : undefined,
   };
 }
 
@@ -796,7 +907,7 @@ function solveGroup(
     st: Avail;
     res: FillResult;
     score: number;
-    ctx: { kerf: number; height: number; trimStart: number; trimEnd: number };
+    ctx: { kerf: number; height: number; trimStart: number; trimEnd: number; lead?: number };
   };
 
   /** The best next stick from `rows`, or null when none of them takes a piece. */
@@ -809,6 +920,7 @@ function solveGroup(
         height: st.height || group.height,
         trimStart: settings.trimStart,
         trimEnd: settings.trimEnd,
+        lead: st.leadS || 0,
       };
       const res = fillStick(live, st.length, ctx, rnd, greedy);
       if (!res.seq.length) continue;
@@ -852,11 +964,16 @@ function solveGroup(
       usableDrop: bestStick.res.drop >= settings.minDrop,
       cuts: bestStick.res.cuts,
       sharedCuts: bestStick.res.shared,
-      trimStart: settings.trimStart,
+      trimStart: bestStick.res.startTrim,
       trimEnd: settings.trimEnd,
       pieces: bestStick.res.seq,
       toOrder: bestStick.st.toOrder,
       plannedFrom: bestStick.st.plannedFrom,
+      ...(bestStick.st.leadEnd ? { leadEnd: bestStick.st.leadEnd } : {}),
+      ...(bestStick.st.leadS ? { leadS: bestStick.st.leadS } : {}),
+      ...(bestStick.res.drop >= settings.minDrop && bestStick.res.dropEnd
+        ? { dropEnd: bestStick.res.dropEnd }
+        : {}),
     });
   }
 
@@ -1020,6 +1137,8 @@ export type InventoryOp = {
   /** FEET - inventory's unit, not the optimizer's. */
   lengthFeet: number;
   quantity: number;
+  /** A drop's mitered end - on a pull, the drop it takes; on a drop, the end it leaves. */
+  end?: DropEnd;
 };
 
 export type InventoryOps = {
@@ -1050,18 +1169,24 @@ export function planToInventoryOps(result: NestResult, denom = 16): InventoryOps
   const pullMap = new Map<string, InventoryOp>();
   const dropMap = new Map<string, InventoryOp>();
 
-  const bump = (map: Map<string, InventoryOp>, rawMaterialId: string, lengthFeet: number) => {
-    const key = rawMaterialId + "|" + lengthFeet.toFixed(6);
+  const bump = (
+    map: Map<string, InventoryOp>,
+    rawMaterialId: string,
+    lengthFeet: number,
+    end?: DropEnd
+  ) => {
+    const key = rawMaterialId + "|" + lengthFeet.toFixed(6) + "|" + dropEndKey(end);
     const row = map.get(key);
     if (row) row.quantity += 1;
-    else map.set(key, { rawMaterialId, lengthFeet, quantity: 1 });
+    else map.set(key, { rawMaterialId, lengthFeet, quantity: 1, ...(end ? { end } : {}) });
   };
 
   for (const s of result.sticks) {
-    bump(pullMap, s.material, s.stockLength / 12);
+    // A pull of a mitered drop carries the drop's end, so it nets against it.
+    bump(pullMap, s.material, s.stockLength / 12, s.leadEnd);
     if (s.usableDrop && s.drop > 0) {
       const roundedInches = Math.floor(s.drop * denom) / denom;
-      if (roundedInches > 0) bump(dropMap, s.material, roundedInches / 12);
+      if (roundedInches > 0) bump(dropMap, s.material, roundedInches / 12, s.dropEnd);
     }
   }
 
@@ -1079,7 +1204,10 @@ export function planToInventoryOps(result: NestResult, denom = 16): InventoryOps
 export type PlannedNest = { nestId: string; jobNumber: string; result: NestResult };
 
 /** A drop an unapplied nest is going to leave. Length in INCHES. */
-export type PlannedDrop = { nestId: string; jobNumber: string; length: number; qty: number };
+export type PlannedDrop = { nestId: string; jobNumber: string; length: number; qty: number; end?: DropEnd };
+
+/** A line of the rack, FEET. `end` set when these are drops with a mitered end. */
+export type RackLine = { length: number; sticks: number; end?: DropEnd };
 
 /**
  * What is really free for the next nest on a material, given the nests ahead
@@ -1101,13 +1229,13 @@ export type PlannedDrop = { nestId: string; jobNumber: string; length: number; q
  * Returns the rack that's left (FEET) and the planned drops (INCHES).
  */
 export function reservePlannedStock(
-  rackFeet: { length: number; sticks: number }[],
+  rackFeet: RackLine[],
   earlier: PlannedNest[],
   trackDrops: boolean,
   denom = 16
-): { rack: { length: number; sticks: number }[]; planned: PlannedDrop[] } {
+): { rack: RackLine[]; planned: PlannedDrop[] } {
   const near = (a: number, b: number) => Math.abs(a - b) <= 1 / 32;
-  const rack = rackFeet.map((l) => ({ length: l.length, sticks: l.sticks }));
+  const rack: RackLine[] = rackFeet.map((l) => ({ length: l.length, sticks: l.sticks, ...(l.end ? { end: l.end } : {}) }));
   const pool: PlannedDrop[] = [];
   const seen = new Set<string>();
 
@@ -1116,17 +1244,23 @@ export function reservePlannedStock(
     for (const s of sticks) {
       if (s.toOrder) continue;
       if (s.plannedFrom && seen.has(s.plannedFrom.nestId)) {
-        const p = pool.find((x) => x.nestId === s.plannedFrom!.nestId && near(x.length, s.stockLength));
+        const mine = (x: PlannedDrop) => x.nestId === s.plannedFrom!.nestId && near(x.length, s.stockLength) && x.qty > 0;
+        const p = pool.find((x) => mine(x) && sameDropEnd(x.end, s.leadEnd)) || pool.find(mine);
         if (p) p.qty = Math.max(0, p.qty - 1);
         continue;
       }
       // Off the rack - including a drop whose nest has been applied since, so
-      // the drop is real inventory now.
-      let best: { length: number; sticks: number } | null = null;
-      for (const r of rack) {
-        if (!near(r.length * 12, s.stockLength)) continue;
-        if (!best || Math.abs(r.length * 12 - s.stockLength) < Math.abs(best.length * 12 - s.stockLength)) best = r;
-      }
+      // the drop is real inventory now. The same mitered end if there is one
+      // (older nests carry no end, so fall back to any line at that length).
+      const pickFrom = (match: (r: RackLine) => boolean): RackLine | null => {
+        let best: RackLine | null = null;
+        for (const r of rack) {
+          if (r.sticks <= 0 || !near(r.length * 12, s.stockLength) || !match(r)) continue;
+          if (!best || Math.abs(r.length * 12 - s.stockLength) < Math.abs(best.length * 12 - s.stockLength)) best = r;
+        }
+        return best;
+      };
+      const best = pickFrom((r) => sameDropEnd(r.end, s.leadEnd)) || pickFrom(() => true);
       if (best) best.sticks = Math.max(0, best.sticks - 1);
     }
     seen.add(n.nestId);
@@ -1135,9 +1269,18 @@ export function reservePlannedStock(
       if (!s.usableDrop || !(s.drop > 0)) continue;
       const len = Math.floor(s.drop * denom) / denom;
       if (len <= 0) continue;
-      const p = pool.find((x) => x.nestId === n.nestId && Math.abs(x.length - len) < 1e-9);
+      const p = pool.find(
+        (x) => x.nestId === n.nestId && Math.abs(x.length - len) < 1e-9 && sameDropEnd(x.end, s.dropEnd)
+      );
       if (p) p.qty += 1;
-      else pool.push({ nestId: n.nestId, jobNumber: n.jobNumber, length: len, qty: 1 });
+      else
+        pool.push({
+          nestId: n.nestId,
+          jobNumber: n.jobNumber,
+          length: len,
+          qty: 1,
+          ...(s.dropEnd ? { end: s.dropEnd } : {}),
+        });
     }
   }
 
